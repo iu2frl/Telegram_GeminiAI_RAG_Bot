@@ -1,6 +1,6 @@
 """Shared runtime state across modules."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import threading
 
 from google.genai import Client, types
@@ -11,6 +11,11 @@ from modules.user_context import UserContextStore
 RATE_LIMIT_REQUESTS_PER_MINUTE = 10
 RATE_LIMIT_TOKENS_PER_MINUTE = 250000  # Aligned with Gemini free tier
 RATE_LIMITER = None  # Initialized in main.py
+
+# Model failover: how long a model is skipped after a model-specific API error
+MODEL_BLACKLIST_DURATION = timedelta(hours=2)
+# HTTP codes treated as model-specific (key/auth errors like 401/403 and bad requests are not)
+MODEL_FAILOVER_ERROR_CODES = {404, 429, 500, 502, 503, 504}
 
 # Global configuration
 GOOGLE_API_KEY = ""
@@ -72,6 +77,24 @@ class GenAiModel:
         self.max_tpm = max_tpm
         self.max_rpd = max_rpd
         self.requests: list[GenAiRequest] = []
+        self.blacklisted_until: datetime | None = None
+
+    def blacklist(self, duration: timedelta = MODEL_BLACKLIST_DURATION, now: datetime | None = None) -> None:
+        """Exclude this model from selection for the given duration."""
+        if now is None:
+            now = datetime.now(tz=timezone.utc)
+        self.blacklisted_until = now + duration
+
+    def is_blacklisted(self, timestamp: datetime | None = None) -> bool:
+        """Check whether the model is temporarily excluded after a model-specific failure."""
+        if self.blacklisted_until is None:
+            return False
+        if timestamp is None:
+            timestamp = datetime.now(tz=timezone.utc)
+        if timestamp >= self.blacklisted_until:
+            self.blacklisted_until = None
+            return False
+        return True
 
     def add_request(self, timestamp: datetime | None = None, token_count: int = 0):
         """Add a request timestamp to the model's request log."""
@@ -84,6 +107,9 @@ class GenAiModel:
 
         if timestamp is None:
             timestamp = datetime.now(tz=timezone.utc)
+
+        if self.is_blacklisted(timestamp):
+            return False
 
         # Clean up old requests
         self.requests = [req for req in self.requests if (timestamp - req.timestamp).total_seconds() < 86400]  # 24 hours
@@ -115,7 +141,7 @@ class GenAiModel:
 
 # Usage limits based on https://aistudio.google.com/usage?timeRange=last-7-days
 MODELS_LIST: list[GenAiModel] = [
-    GenAiModel("gemini-3.5-flash-lite", max_rpm=15, max_tpm=250000, max_rpd=500),
+    GenAiModel("gemini-3.1-flash-lite", max_rpm=15, max_tpm=250000, max_rpd=500),
     GenAiModel("gemini-3.5-flash-lite", max_rpm=15, max_tpm=250000, max_rpd=500),
     GenAiModel("gemini-3.6-flash", max_rpm=5, max_tpm=250000, max_rpd=20),
     GenAiModel("gemini-3-8-flash", max_rpm=5, max_tpm=250000, max_rpd=20),

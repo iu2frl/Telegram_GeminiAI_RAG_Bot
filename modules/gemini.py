@@ -9,6 +9,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 
 from google import genai
+from google.genai import errors as genai_errors
 
 from modules import state
 from modules.exceptions import (
@@ -18,7 +19,6 @@ from modules.exceptions import (
     GeminiRagUploadException,
 )
 from modules.repos import clone_or_pull_repo, list_files_in_folder
-from modules.state import GenAiModel
 from modules.prompt_security import build_safe_prompt, validate_prompt_safety
 
 mimetypes.add_type("text/markdown", ".md")
@@ -156,10 +156,8 @@ async def gemini_query_sources(user_request: str, user_id: int | None = None) ->
         raise GeminiQueryException(e) from e
 
 
-async def gemini_generate_content_fixed_model(user_request: str) -> str:
-    """Generates content using Gemini AI and custom settings."""
-
-    response = ""
+async def gemini_generate_content_fixed_model(user_request: str) -> tuple[str, int]:
+    """Generates content using a fixed Gemini model. Returns (response, token_count)."""
 
     try:
         logging.debug("Using fixed Gemini model [%s] for the request", state.GOOGLE_API_MODEL)
@@ -169,47 +167,61 @@ async def gemini_generate_content_fixed_model(user_request: str) -> str:
         logging.error("Failed to generate content with fixed model: %s", e)
         raise GeminiQueryException(e) from e
 
-    return response
+    return response, token_count
+
+
+def _is_model_specific_error(error: Exception) -> bool:
+    """Return True for API errors caused by the model (overloaded, missing, quota), not by the key or request."""
+    return isinstance(error, genai_errors.APIError) and error.code in state.MODEL_FAILOVER_ERROR_CODES
 
 
 async def gemini_generate_content_auto_model(user_request: str) -> tuple[str, int]:
-    """Generates content using Gemini AI with automatic model selection. Returns (response, token_count)."""
+    """
+    Generates content trying each available model in order.
+    A model failing with a model-specific error is blacklisted and the request moves to the next one.
+    Returns (response, token_count).
+    """
 
-    # Check if the model is available
-    if not state.MODELS_LIST or len(state.MODELS_LIST) == 0:
+    if not state.MODELS_LIST:
         raise GeminiQueryException("No Gemini models are configured for automatic selection")
 
-    model_to_use: GenAiModel | None = None
+    tried_names: set[str] = set()
+    last_error: Exception | None = None
 
     for model in state.MODELS_LIST:
-        if model.is_available():
-            model_to_use = model
-            break
+        # The list may contain the same model name more than once
+        if model.name in tried_names or not model.is_available():
+            continue
+        tried_names.add(model.name)
 
-    if not model_to_use:
-        logging.warning("No Gemini model is currently available due to rate limiting")
-        raise GeminiQueryException("Service is currently unavailable due to high demand. Please try again later.")
+        logging.debug("Selected Gemini model [%s] for the request", model.name)
+        request_timestamp = datetime.now(tz=timezone.utc)
+        token_count = 0
 
-    logging.debug("Selected Gemini model [%s] for the request", model_to_use.name)
-    request_timestamp = datetime.now(tz=timezone.utc)
-    token_count = 0
-    response = ""
+        try:
+            response, token_count = await _gemini_generate_content(user_request, model.name)
+            logging.info("Gemini API call to [%s] used %i tokens", model.name, token_count)
+            return response, token_count
+        except Exception as e:
+            if not _is_model_specific_error(e):
+                logging.error("Failed to get response from Gemini API: %s", e)
+                raise GeminiQueryException(e) from e
+            last_error = e
+            model.blacklist()
+            logging.warning("Model [%s] failed with a model-specific error (%s), blacklisted until [%s]. Trying next model",
+                            model.name, e, model.blacklisted_until)
+        finally:
+            # Log the request for rate limiting
+            model.add_request(timestamp=request_timestamp, token_count=token_count)
+            logging.info("Model [%s] request log updated. RPM: [%i], TPM: [%i], RPD: [%i]",
+                         model.name, model.get_rpm(), model.get_tpm(), model.get_rpd())
 
-    try:
-        response, token_count = await _gemini_generate_content(user_request, model_to_use.name)
-        logging.info("Gemini API call to [%s] used %i tokens", model_to_use.name, token_count)
+    if last_error is not None:
+        raise GeminiQueryException(f"All available Gemini models failed, last error: {last_error}") from last_error
 
-    except Exception as e:
-        logging.error("Failed to get response from Gemini API: %s", e)
-        raise GeminiQueryException(e) from e
+    logging.warning("No Gemini model is currently available (rate limited or blacklisted)")
+    raise GeminiQueryException("Service is currently unavailable due to high demand. Please try again later.")
 
-    finally:
-        # Log the request for rate limiting
-        model_to_use.add_request(timestamp=request_timestamp, token_count=token_count)
-        logging.info("Model [%s] request log updated. RPM: [%i], TPM: [%i], RPD: [%i]",
-                     model_to_use.name, model_to_use.get_rpm(), model_to_use.get_tpm(), model_to_use.get_rpd())
-
-    return response, token_count
 
 async def _gemini_generate_content(user_request: str, model: str) -> tuple[str, int]:
     """Generates content using Gemini AI and returns the response along with token count."""
