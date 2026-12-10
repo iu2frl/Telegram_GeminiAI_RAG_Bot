@@ -40,6 +40,7 @@ UploadedFiles: list[types.File] = []
 GEMINI_CLIENT: Client | None = None
 GEMINI_FILES_EXPIRE_AT: datetime | None = None
 HEALTH_READY = False
+MODELS_DISCOVERED = False
 USER_CONTEXT = UserContextStore(max_turns=6, max_chars=6000)
 
 # Model configuration

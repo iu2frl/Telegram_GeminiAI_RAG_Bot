@@ -24,6 +24,37 @@ from modules.prompt_security import build_safe_prompt, validate_prompt_safety
 mimetypes.add_type("text/markdown", ".md")
 
 
+def gemini_discover_models() -> list[str]:
+    """
+    Query the API for the models available to this key and log those supporting text generation.
+    Informational only: it does not change MODELS_LIST. Never raises.
+    """
+    if state.GEMINI_CLIENT is None:
+        return []
+
+    try:
+        all_models = list(state.GEMINI_CLIENT.models.list())
+    except Exception as e:
+        logging.warning("Model discovery failed: %s", e)
+        return []
+
+    text_models = [m for m in all_models if "generateContent" in (m.supported_actions or [])]
+    logging.info("Model discovery: API returned [%i] models, [%i] support generateContent", len(all_models), len(text_models))
+
+    names: list[str] = []
+    for model in text_models:
+        name = str(model.name or "").removeprefix("models/")
+        names.append(name)
+        logging.info("Discovered model [%s] (display: [%s], input tokens: [%s], output tokens: [%s])",
+                     name, model.display_name, model.input_token_limit, model.output_token_limit)
+
+    configured = {m.name for m in state.MODELS_LIST}
+    for name in sorted(configured - set(names)):
+        logging.warning("Configured model [%s] was not returned by the API with generateContent support", name)
+
+    return names
+
+
 def gemini_initialize(update_repository: bool = True) -> None:
     """Initializes the Gemini AI parameters"""
 
@@ -33,6 +64,9 @@ def gemini_initialize(update_repository: bool = True) -> None:
         state.GEMINI_CLIENT = genai.Client(api_key=state.GOOGLE_API_KEY)
         # Initialize the Gemini model
         logging.info("Initializing Gemini client for model [%s]", state.GOOGLE_API_MODEL)
+        if not state.MODELS_DISCOVERED:
+            state.MODELS_DISCOVERED = True
+            gemini_discover_models()
     except Exception as e:
         logging.critical("Failed to initialize Gemini client: %s", e)
         raise GeminiApiInitializeException(e) from e
